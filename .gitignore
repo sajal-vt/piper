@@ -4,3 +4,5 @@ __pycache__/
 .triton-cache/
 lux/results/*
 !lux/results/.gitkeep
+lux/checkpoints/*
+!lux/checkpoints/.gitkeep

@@ -2,6 +2,7 @@
 
 import os
 import time
+import json
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -16,6 +17,23 @@ from torch.profiler import profile, ProfilerActivity, record_function
 import gc
 import sys
 from count_true_parameters import count_true_model_parameters
+from checkpointing import (
+    CheckpointTopology,
+    load_sharded_checkpoint,
+    save_sharded_checkpoint,
+)
+from expert_migration import (
+    build_contiguous_groups,
+    max_to_mean_imbalance,
+    plan_minimal_rebalance,
+)
+from expert_state_migration import (
+    SwapInstruction,
+    broadcast_instructions,
+    migrate_expert_state,
+)
+from migration_scheduler import MigrationSchedulerState
+from migratable_gate import MigratableTopKGate
 
 # ---------------------------------------------------------------------------
 # Argument parsing  (all original args preserved; pipeline args added)
@@ -39,7 +57,10 @@ parser.add_argument('--a2a_ffn_overlap_degree', type=int, default=1)
 parser.add_argument('--allreduce_degree', type=int, default=1)
 parser.add_argument('--num_steps', type=int, default=5)
 parser.add_argument('--parallel_type', type=str, default='adaptive:1')
-parser.add_argument('--checkpoint_path', type=str, default='')
+parser.add_argument('--checkpoint_path', '--checkpoint-path', type=str, default='')
+parser.add_argument('--resume-from-checkpoint', type=str, default='')
+parser.add_argument('--checkpoint-save-interval-steps', type=int, default=0)
+parser.add_argument('--checkpoint-save-at-end', action='store_true')
 parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
 parser.add_argument('--use_2dh', default=False, action='store_true')
 parser.add_argument('--eval', default=False, action='store_true')
@@ -50,6 +71,17 @@ parser.add_argument('--expert_type', type=str, default='ffn')
 parser.add_argument('--num_layers', type=int, default=4,
                     help='Total number of FullMoELayers in SMOREModel')
 parser.add_argument('--checkpoint_activation', default=False, action='store_true')
+
+# Dynamic expert migration. Dry-run and live execution are mutually exclusive.
+parser.add_argument('--migration-dry-run', action='store_true')
+parser.add_argument('--expert-migration', action='store_true')
+parser.add_argument('--migration-interval-steps', type=int, default=10)
+parser.add_argument('--migration-warmup-steps', type=int, default=0)
+parser.add_argument('--migration-imbalance-threshold', type=float, default=0.1)
+parser.add_argument('--migration-max-iterations', type=int, default=100)
+parser.add_argument('--migration-max-swaps', type=int, default=8)
+parser.add_argument('--migration-hysteresis-ratio', type=float, default=0.8)
+parser.add_argument('--migration-min-steps-between-events', type=int, default=10)
 
 # Attention related
 parser.add_argument('--num_attention_heads', type=int, default=16)
@@ -67,6 +99,32 @@ parser.add_argument('--num_microbatches', type=int, default=4,
 parser.add_argument('--profile_location', type=str,default="profile-1N")
 
 args = parser.parse_args()
+
+if args.migration_interval_steps <= 0:
+    parser.error('--migration-interval-steps must be positive')
+if args.migration_warmup_steps < 0:
+    parser.error('--migration-warmup-steps must be non-negative')
+if args.migration_imbalance_threshold < 0:
+    parser.error('--migration-imbalance-threshold must be non-negative')
+if args.migration_max_iterations < 0:
+    parser.error('--migration-max-iterations must be non-negative')
+if args.migration_max_swaps < 0:
+    parser.error('--migration-max-swaps must be non-negative')
+if not 0 <= args.migration_hysteresis_ratio <= 1:
+    parser.error('--migration-hysteresis-ratio must be in [0, 1]')
+if args.migration_min_steps_between_events < 0:
+    parser.error('--migration-min-steps-between-events must be non-negative')
+if args.migration_dry_run and args.expert_migration:
+    parser.error('--migration-dry-run and --expert-migration are exclusive')
+if args.checkpoint_save_interval_steps < 0:
+    parser.error('--checkpoint-save-interval-steps must be non-negative')
+if (
+    (args.checkpoint_save_interval_steps or args.checkpoint_save_at_end)
+    and not args.checkpoint_path
+):
+    parser.error('checkpoint saving requires --checkpoint-path')
+
+migration_enabled = args.migration_dry_run or args.expert_migration
 
 print(f"Running with these ARGUMENTS {args}", flush=True)
 if args.use_tensorcore:
@@ -219,27 +277,38 @@ assert dist_world_size % num_stages == 0, \
     f"world_size ({dist_world_size}) must be divisible by num_pipeline_stages ({num_stages})"
 
 # ---------------------------------------------------------------------------
-# Layer definitions  (FullMoELayer unchanged from original SMOREModel)
+# Layer definitions
 # ---------------------------------------------------------------------------
 
 class FullMoELayer(torch.nn.Module):
     """Attention + MoE block — the building block of SMOREModel."""
 
-    def __init__(self, layer_seed: int, group=None):
+    def __init__(self, layer_seed: int, layer_id: int, group=None):
         super().__init__()
+        self.layer_id = layer_id
         self.attn = AttentionSDPA(
             model_dim,
             args.num_attention_heads,
             attention_dropout=args.attention_dropout,
             use_rotary_pos_emb=args.use_rotary_pos_emb,
         )
-        self.moe = tutel_moe.moe_layer(
-            gate_type={
+        if migration_enabled:
+            gate_type = {
+                'type': 'custom',
+                'module': MigratableTopKGate,
+                'k': top_value,
+                'fp32_gate': args.fp32_gate,
+                'capacity_factor': args.capacity_factor,
+            }
+        else:
+            gate_type = {
                 'type': 'top',
                 'k': top_value,
                 'fp32_gate': args.fp32_gate,
                 'capacity_factor': args.capacity_factor,
-            },
+            }
+        self.moe = tutel_moe.moe_layer(
+            gate_type=gate_type,
             experts={
                 'type': 'ffn',
                 'count_per_node': num_local_experts,
@@ -254,17 +323,19 @@ class FullMoELayer(torch.nn.Module):
             use_2dh=args.use_2dh,
             group=group,
         )
-    '''
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        #attn_out, _ = self.attn(x)
-        if args.checkpoint_activation:
-            attn_out, _ = checkpoint(self.attn, x, use_reentrant=False)
-        else:
-            attn_out, _ = self.attn(x)
-        if args.megablocks_size > 0:
-            return self.moe(attn_out, megablocks_size=args.megablocks_size)
-        return self.moe(attn_out)
-    '''
+        self.register_buffer(
+            '_migration_routed_load',
+            torch.zeros(self.moe.num_global_experts, dtype=torch.int64),
+            persistent=False,
+        )
+        self.migration_scheduler = MigrationSchedulerState(
+            threshold=args.migration_imbalance_threshold,
+            hysteresis_ratio=args.migration_hysteresis_ratio,
+            min_steps_between_events=(
+                args.migration_min_steps_between_events
+            ),
+        )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if args.checkpoint_activation:
             attn_out, _ = checkpoint(self.attn, x, use_reentrant=False)
@@ -272,15 +343,40 @@ class FullMoELayer(torch.nn.Module):
             attn_out, _ = self.attn(x)
         if args.checkpoint_activation:
             if args.megablocks_size > 0:
-                return checkpoint(
-                        self.moe, attn_out, megablocks_size=args.megablocks_size, use_rentrant=False)
-            return checkpoint(self.moe, attn_out, use_reentrant=False)
-            
+                result = checkpoint(
+                    self.moe,
+                    attn_out,
+                    megablocks_size=args.megablocks_size,
+                    use_reentrant=False,
+                )
+            else:
+                result = checkpoint(self.moe, attn_out, use_reentrant=False)
         else:
             if args.megablocks_size > 0:
-                return self.moe(attn_out, megablocks_size=args.megablocks_size)
-           
-            return self.moe(attn_out)
+                result = self.moe(
+                    attn_out, megablocks_size=args.megablocks_size
+                )
+            else:
+                result = self.moe(attn_out)
+        if migration_enabled:
+            dispatch_count = self.moe.dispatch_count.detach().to(
+                device=self._migration_routed_load.device,
+                dtype=torch.int64,
+            )
+            self._migration_routed_load.add_(dispatch_count)
+        return result
+
+    def migration_load_snapshot(self):
+        return self._migration_routed_load.clone()
+
+    def reset_migration_load(self):
+        self._migration_routed_load.zero_()
+
+    def migration_gate(self):
+        gate = self.moe.gates[0]
+        if not isinstance(gate, MigratableTopKGate):
+            raise TypeError('migration requires MigratableTopKGate')
+        return gate
 
 class OutputHead(nn.Module):
     """Pools token dimension and projects to num_classes for CrossEntropyLoss.
@@ -339,7 +435,11 @@ class PipelineStageModule(nn.Module):
         # layer_seed mirrors the original per-rank seed convention
         self.embedding = nn.Embedding(vocab_size, model_dim) if is_first_stage else None
         self.layers = nn.ModuleList([
-            FullMoELayer(layer_seed=dist_rank + idx + 1, group=ep_group)
+            FullMoELayer(
+                layer_seed=dist_rank + idx + 1,
+                layer_id=idx,
+                group=ep_group,
+            )
             for idx in range(layer_start, layer_end)
         ])
         # OutputHead only on the last stage; enables CrossEntropyLoss on logits
@@ -362,6 +462,182 @@ class PipelineStageModule(nn.Module):
             if l is not None:
                 total = l if total is None else total + l
         return total
+
+
+def rebalance_experts(stage_module, optimizer, ep_group, step):
+    """Plan and optionally execute Algorithm 2 at a safe step boundary."""
+
+    if step <= args.migration_warmup_steps:
+        return
+    if step % args.migration_interval_steps:
+        return
+
+    ep_rank = dist.get_rank(ep_group)
+    for layer in stage_module.layers:
+        routed_load = layer.migration_load_snapshot()
+        dist.all_reduce(routed_load, op=dist.ReduceOp.SUM, group=ep_group)
+        record = None
+        instructions = None
+        scheduler_control = None
+        if ep_rank == 0:
+            loads = [int(value) for value in routed_load.cpu().tolist()]
+            gate = layer.migration_gate()
+            placement = [
+                int(value)
+                for value in gate.physical_to_logical.cpu().tolist()
+            ]
+            groups = build_contiguous_groups(
+                loads,
+                experts_per_rank=layer.moe.num_local_experts,
+                physical_to_logical=placement,
+            )
+            initial_group_loads = tuple(
+                sum(expert.load for expert in group) for group in groups
+            )
+            imbalance = max_to_mean_imbalance(initial_group_loads)
+            scheduler_decision = layer.migration_scheduler.evaluate(
+                step=step,
+                imbalance=imbalance,
+            )
+            plan = None
+            if scheduler_decision.should_plan:
+                plan = plan_minimal_rebalance(
+                    groups,
+                    max_iterations=args.migration_max_iterations,
+                    max_swaps=args.migration_max_swaps,
+                )
+            selected_swaps = plan.swaps if plan else ()
+            skip_reason = scheduler_decision.reason
+            if scheduler_decision.should_plan and not selected_swaps:
+                skip_reason = 'no_improving_swap'
+            instructions = tuple(
+                SwapInstruction(
+                    first_rank=swap.high_rank,
+                    first_slot=swap.high_slot,
+                    first_logical_expert=swap.high_logical_expert_id,
+                    second_rank=swap.low_rank,
+                    second_slot=swap.low_slot,
+                    second_logical_expert=swap.low_logical_expert_id,
+                )
+                for swap in selected_swaps
+            )
+            scheduler_control = torch.tensor(
+                [
+                    int(scheduler_decision.armed_after),
+                    int(bool(selected_swaps)),
+                ],
+                dtype=torch.int64,
+                device=layer._migration_routed_load.device,
+            )
+            record = {
+                'step': step,
+                'stage': stage_rank,
+                'layer': layer.layer_id,
+                'mode': 'live' if args.expert_migration else 'dry-run',
+                'expert_loads': loads,
+                'group_loads_before': list(initial_group_loads),
+                'group_loads_after': list(
+                    plan.final_group_loads if plan else initial_group_loads
+                ),
+                'imbalance': imbalance,
+                'threshold': args.migration_imbalance_threshold,
+                'low_watermark': layer.migration_scheduler.low_watermark,
+                'skip_reason': skip_reason,
+                'scheduler_armed_before': scheduler_decision.armed_before,
+                'scheduler_armed_after': scheduler_decision.armed_after,
+                'last_event_step_before': int(
+                    layer.migration_scheduler.last_event_step.item()
+                ),
+                'swap_count': plan.swap_count if plan else 0,
+                'swaps': [
+                    {
+                        'high_rank': swap.high_rank,
+                        'high_slot': swap.high_slot,
+                        'high_logical_expert': swap.high_logical_expert_id,
+                        'low_rank': swap.low_rank,
+                        'low_slot': swap.low_slot,
+                        'low_logical_expert': swap.low_logical_expert_id,
+                        'improvement': swap.improvement,
+                    }
+                    for swap in selected_swaps
+                ],
+            }
+
+        instructions = broadcast_instructions(
+            instructions,
+            group=ep_group,
+            device=layer._migration_routed_load.device,
+        )
+        if scheduler_control is None:
+            scheduler_control = torch.zeros(
+                2,
+                dtype=torch.int64,
+                device=layer._migration_routed_load.device,
+            )
+        dist.broadcast(scheduler_control, group=ep_group, group_src=0)
+        armed_after = bool(scheduler_control[0].item())
+        event_happened = bool(scheduler_control[1].item())
+        bytes_transferred = 0
+        migration_ms = 0.0
+        if args.expert_migration and instructions:
+            dist.barrier(ep_group)
+            torch.cuda.synchronize()
+            migration_start = time.monotonic()
+            migration_result = migrate_expert_state(
+                experts=layer.moe.experts,
+                optimizer=optimizer,
+                physical_to_logical=(
+                    layer.migration_gate().physical_to_logical
+                ),
+                instructions=instructions,
+                group=ep_group,
+            )
+            torch.cuda.synchronize()
+            elapsed_ms = torch.tensor(
+                [(time.monotonic() - migration_start) * 1000.0],
+                dtype=torch.float64,
+                device=layer._migration_routed_load.device,
+            )
+            dist.all_reduce(elapsed_ms, op=dist.ReduceOp.MAX, group=ep_group)
+            bytes_transferred = migration_result.bytes_transferred
+            migration_ms = float(elapsed_ms.item())
+            if ep_rank == 0:
+                record['physical_to_logical_after'] = [
+                    int(value)
+                    for value in (
+                        layer.migration_gate().physical_to_logical.cpu().tolist()
+                    )
+                ]
+        layer.migration_scheduler.apply_decision(
+            step=step,
+            armed_after=armed_after,
+            event_happened=event_happened,
+            bytes_transferred=bytes_transferred,
+            migration_ms=migration_ms,
+        )
+
+        if ep_rank == 0:
+            record['bytes_transferred'] = bytes_transferred
+            record['migration_ms'] = migration_ms
+            record['event_count'] = int(
+                layer.migration_scheduler.event_count.item()
+            )
+            record['cumulative_bytes'] = int(
+                layer.migration_scheduler.cumulative_bytes.item()
+            )
+            record['cumulative_ms'] = float(
+                layer.migration_scheduler.cumulative_ms.item()
+            )
+            prefix = (
+                'MIGRATION-EVENT '
+                if args.expert_migration
+                else 'MIGRATION-DRY-RUN '
+            )
+            print(
+                prefix + json.dumps(record, sort_keys=True),
+                flush=True,
+            )
+        layer.reset_migration_load()
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +844,74 @@ if is_first:
 if is_last:
     y = torch.randint(0, model_dim, (batch_size,), device="cpu").pin_memory()
 
+checkpoint_topology = CheckpointTopology(
+    world_size=dist_world_size,
+    pipeline_parallel_size=pp_size,
+    expert_parallel_size=ep_size,
+    num_layers=num_layers,
+    model_dim=model_dim,
+    hidden_size=hidden_size,
+    num_local_experts=num_local_experts,
+    dtype=args.dtype,
+    migration_enabled=migration_enabled,
+    global_rank=dist_rank,
+    stage_rank=stage_rank,
+    layer_start=layer_start,
+    layer_end=layer_end,
+)
+
+
+def validate_restored_migration_state():
+    if not migration_enabled:
+        return
+    for layer in stage_module.layers:
+        gate = layer.migration_gate()
+        gate.validate_placement()
+        scheduler = layer.migration_scheduler
+        state = torch.cat(
+            (
+                gate.physical_to_logical,
+                torch.stack(
+                    (
+                        scheduler.armed.to(torch.int64),
+                        scheduler.last_event_step,
+                        scheduler.event_count,
+                        scheduler.cumulative_bytes,
+                    )
+                ),
+            )
+        )
+        gathered = [torch.empty_like(state) for _ in range(ep_size)]
+        dist.all_gather(gathered, state, group=ep_group)
+        if any(not torch.equal(state, peer) for peer in gathered):
+            raise RuntimeError(
+                f'restored migration state differs in layer {layer.layer_id}'
+            )
+
+
+start_step = 0
+if args.resume_from_checkpoint:
+    start_step, restored_checkpoint = load_sharded_checkpoint(
+        args.resume_from_checkpoint,
+        model=stage_module,
+        optimizer=optimizer,
+        topology=checkpoint_topology,
+        device=device,
+    )
+    validate_restored_migration_state()
+    if dist_rank == 0:
+        print(
+            'CHECKPOINT-RESUME '
+            + json.dumps(
+                {
+                    'path': str(restored_checkpoint),
+                    'step': start_step,
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+
 '''
 print(f"SD: shapes of x and y = {x.shape}, {y.shape}", flush=True)
 print(f"SD: dtypes of x and y = {x.dtype}, {y.dtype}", flush=True)
@@ -614,7 +958,8 @@ average_steps = 0
 num_steps    = args.num_steps
 dist.barrier()
 #safe_exit()
-for i in range(num_steps):
+for local_step in range(num_steps):
+    i = start_step + local_step
     t_start = time.time() #system.record_time()
     print(f"Inside the loop for the {i}th iteration", flush=True)
     losses = []   # filled in-place by the last stage; empty on all other stages
@@ -628,7 +973,19 @@ for i in range(num_steps):
         losses = []
         if HAS_PIPE:
             print(f"Rank={rank}, First = {is_first}, Last = {is_last}", flush=True)
-            if is_first:
+            if is_first and is_last:
+                # Single-stage qualification: the same rank owns both input
+                # and target sides of the pipeline schedule.
+                x_gpu = x.to("cuda")
+                y_gpu = y.to("cuda")
+                schedule.step(
+                    x_gpu,
+                    target=y_gpu.long(),
+                    losses=losses,
+                )
+                del x_gpu, y_gpu
+                print(f"Rank={rank} completed single-stage pass", flush=True)
+            elif is_first:
                 # First stage: provide input micro-batches to the pipeline
                 x_gpu = x.to("cuda")
                 schedule.step(x_gpu)
@@ -665,16 +1022,18 @@ for i in range(num_steps):
 
         print("Completed step", flush=True) 
         # All-reduce gradients for shared (non-expert / gate) parameters
-        '''
-        if dist_world_size > 1:
+        if migration_enabled and dist_world_size > 1:
             for p in params_for_all_reduce:
                 if p.grad is not None:
-                    #p.grad /= ep_size 
-                    p.grad = net.simple_all_reduce(p.grad, group=ep_group)
-                    p.grad /= args.ep_size
-        '''
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.SUM, group=ep_group)
+                    p.grad.div_(args.ep_size)
         optimizer.step()
-        #optimizer.zero_grad()
+        if args.expert_migration:
+            # Live migration occurs post-step, when gradients are no longer
+            # part of the state transaction.
+            optimizer.zero_grad(set_to_none=True)
+        if migration_enabled:
+            rebalance_experts(stage_module, optimizer, ep_group, i + 1)
 
     else:
         # ------------------------------------------------------------------
@@ -731,9 +1090,39 @@ for i in range(num_steps):
             flush=True
         )
 
-    if i + 10 >= num_steps:
+    if local_step + 10 >= num_steps:
         average_time += t_stop - t_start
         average_steps += 1
+    completed_step = i + 1
+    save_for_interval = (
+        args.checkpoint_save_interval_steps > 0
+        and completed_step % args.checkpoint_save_interval_steps == 0
+    )
+    save_for_end = args.checkpoint_save_at_end and local_step + 1 == num_steps
+    if save_for_interval or save_for_end:
+        checkpoint_start = time.monotonic()
+        saved_checkpoint = save_sharded_checkpoint(
+            args.checkpoint_path,
+            step=completed_step,
+            model=stage_module,
+            optimizer=optimizer,
+            topology=checkpoint_topology,
+        )
+        if dist_rank == 0:
+            print(
+                'CHECKPOINT-SAVE '
+                + json.dumps(
+                    {
+                        'path': str(saved_checkpoint),
+                        'step': completed_step,
+                        'save_ms': (
+                            time.monotonic() - checkpoint_start
+                        ) * 1000.0,
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
     #break
 
 print("Got out of the loop", flush=True)
