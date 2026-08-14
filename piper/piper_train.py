@@ -121,7 +121,6 @@ def setup_distributed_env():
         timeout=default_pg_timeout,
         rank=world_rank,
         world_size=world_size,
-        device_id=0,
     )
     
 
@@ -136,7 +135,42 @@ dist.barrier()
 from tutel import system
 from tutel import moe as tutel_moe
 from tutel import net
+from tutel.impls import communicate as tutel_communicate
 from attentions import AttentionSDPA
+
+
+def _init_tutel_overlap_for_subgroup(group, num_split, split_dim):
+    """Initialize overlap streams from rank zero of the EP subgroup.
+
+    The released Tutel implementation passes ``src=0`` to ``broadcast``.
+    Modern PyTorch interprets that as global rank zero, which is not a member
+    of EP groups on pipeline stages after stage zero.  ``group_src=0`` keeps
+    the intended subgroup-rank semantics.
+    """
+    status = tutel_communicate.AllToAllStatus
+    world_size = tutel_communicate.get_world_size(group)
+    if world_size <= 1:
+        return
+
+    status.num_split = num_split
+    status.split_dim = split_dim
+    if not status.initialized:
+        world_rank = tutel_communicate.get_world_rank(group)
+        kernel = tutel_communicate.tutel_custom_kernel
+        unique_id_size = kernel.get_nccl_unique_id_size()
+        unique_id = torch.zeros([unique_id_size], dtype=torch.int8).cpu()
+        if world_rank == 0:
+            kernel.get_nccl_unique_id(unique_id)
+        unique_id = unique_id.cuda()
+        dist.broadcast(unique_id, group=group, group_src=0)
+        kernel.init_nccl(unique_id.cpu(), world_size, world_rank,
+                         status.max_num_split)
+        status.initialized = True
+
+
+tutel_communicate.AllToAllStatus.init = staticmethod(
+    _init_tutel_overlap_for_subgroup
+)
 
 dist_rank       = dist.get_rank() #parallel_env.global_rank
 dist_world_size = dist.get_world_size() #parallel_env.global_size
@@ -405,7 +439,8 @@ class Schedule1F1BWithEPSync(Schedule1F1B):
         self.ep_group = ep_group
 
     def _step_microbatches(self, arg_mbs=None, kwarg_mbs=None,
-                            target_mbs=None, losses=None):
+                            target_mbs=None, losses=None,
+                            return_outputs=True, loss_kwargs=None):
         # Patch forward_one_chunk and backward_one_chunk on the stage
         # to inject barriers transparently, so the rest of the schedule
         # body doesn't need to change at all.
@@ -425,7 +460,14 @@ class Schedule1F1BWithEPSync(Schedule1F1B):
         self._stage.forward_one_chunk  = fwd_with_barrier
         self._stage.backward_one_chunk = bwd_with_barrier
         try:
-            super()._step_microbatches(arg_mbs, kwarg_mbs, target_mbs, losses)
+            return super()._step_microbatches(
+                arg_mbs=arg_mbs,
+                kwarg_mbs=kwarg_mbs,
+                target_mbs=target_mbs,
+                losses=losses,
+                return_outputs=return_outputs,
+                loss_kwargs=loss_kwargs,
+            )
         finally:
             # Always restore, even if an exception is raised
             self._stage.forward_one_chunk  = original_fwd
@@ -445,17 +487,17 @@ if HAS_PIPE:
         _example_input = torch.zeros(
             micro_batch_size, args.num_tokens, model_dim,          # [1, 4096] int64
             dtype=torch.get_default_dtype(), device=device,
-        )
+        ).requires_grad_(True)
     if is_last:
         _example_output = torch.zeros(
             micro_batch_size, model_dim,
             dtype=torch.get_default_dtype(), device=device,
-        ) 
+        ).requires_grad_(True)
     else: 
         _example_output = torch.zeros(
             micro_batch_size, args.num_tokens, model_dim,
             dtype=torch.get_default_dtype(), device=device,
-        )
+        ).requires_grad_(True)
 
     dist.barrier()
     
@@ -481,10 +523,11 @@ if HAS_PIPE:
     # loss_fn is only invoked on the last stage; ignored by other stages.
     dist.barrier()
     print(f"Rank {dist_rank}: entering Schedule1F1B init", flush=True)
-    schedule = Schedule1F1B(
+    schedule = Schedule1F1BWithEPSync(
         stage=pipe_stage,
         n_microbatches=num_microbatches,
         loss_fn=criterion,
+        ep_group=ep_group,
     )
     print(f"Rank - {dist_rank}, created schedule", flush=True)
     schedule.ep_group = ep_group
@@ -567,6 +610,7 @@ print(
 # `losses` is populated in-place by Schedule1F1B on the last stage only.
 # ---------------------------------------------------------------------------
 average_time = 0.0
+average_steps = 0
 num_steps    = args.num_steps
 dist.barrier()
 #safe_exit()
@@ -662,6 +706,13 @@ for i in range(num_steps):
     t_stop = time.time() #system.record_time()
     mean_loss = (sum(float(l.detach()) for l in losses) / len(losses)
              if (is_last and losses) else float('nan'))
+    # Rank zero belongs to the first pipeline stage and therefore has no local
+    # loss.  Emit the loss from the first rank of the final stage as a separate
+    # record. Avoid adding a global NCCL collective outside the pipeline
+    # schedule, since that is unsafe relative to Tutel's subgroup streams.
+    if rank == (pp_size - 1) * ep_size:
+        print('LOSS-%s [stage %d]: loss = %.5f' %
+              (i, stage_rank, mean_loss), flush=True)
     
     mm_coef = 1 if args.eval else 3
     tflops_ffn = (batch_size * num_tokens * model_dim * hidden_size
@@ -682,10 +733,10 @@ for i in range(num_steps):
 
     if i + 10 >= num_steps:
         average_time += t_stop - t_start
+        average_steps += 1
     #break
 
 print("Got out of the loop", flush=True)
-average_time /= 10
+average_time /= average_steps
 print(f'\n[Summary] Average synchronized step_time = {average_time:.6f} sec.', flush=True)
 dist.destroy_process_group()
-
