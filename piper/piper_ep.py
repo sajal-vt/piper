@@ -15,7 +15,10 @@ from tutel import system
 from tutel import moe as tutel_moe
 from tutel import net
 
-from attentions import AttentionSDPA
+if __package__:
+    from .attentions import AttentionSDPA
+else:
+    from attentions import AttentionSDPA
 import torch
 from torch.utils.checkpoint import checkpoint
 

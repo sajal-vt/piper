@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+profile-*/
+piper-router-profile/
+piper-torch-profile/
