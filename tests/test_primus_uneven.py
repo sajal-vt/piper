@@ -12,6 +12,7 @@ from piper.primus_uneven import (
     PrimusUnevenMoE,
     TutelPrimusUnevenMoE,
     build_expert_permutation,
+    build_peer_major_permutation,
 )
 
 
@@ -24,7 +25,14 @@ def reference_grouped_gemm(a, b, group_lens):
     return torch.cat(outputs, dim=0)
 
 
-def _distributed_reference_worker(rank, world_size, init_path, overlap_degree=1):
+def _distributed_reference_worker(
+    rank,
+    world_size,
+    init_path,
+    overlap_degree=1,
+    coalesce_overlap_backward=False,
+    coalesce_overlap_communication=False,
+):
     os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     dist.init_process_group(
         "gloo",
@@ -45,6 +53,8 @@ def _distributed_reference_worker(rank, world_size, init_path, overlap_degree=1)
             gate_seed=31,
             expert_seed=100 + rank,
             overlap_degree=overlap_degree,
+            coalesce_overlap_backward=coalesce_overlap_backward,
+            coalesce_overlap_communication=coalesce_overlap_communication,
             grouped_gemm=reference_grouped_gemm,
         )
         generator = torch.Generator().manual_seed(200 + rank)
@@ -102,6 +112,40 @@ class PrimusUnevenTests(unittest.TestCase):
         self.assertEqual(moe.w1.dtype, torch.float16)
         self.assertEqual(moe.w2.dtype, torch.float16)
 
+    def test_fused_merge_requires_degree_two_coalesced_backward(self):
+        with self.assertRaisesRegex(ValueError, "coalesced overlap backward"):
+            TutelPrimusUnevenMoE(
+                model_dim=4,
+                hidden_size=7,
+                num_local_experts=3,
+                top_k=2,
+                overlap_degree=2,
+                fuse_overlap_merge=True,
+                grouped_gemm=reference_grouped_gemm,
+            )
+
+        with self.assertRaisesRegex(ValueError, "requires coalesced backward"):
+            TutelPrimusUnevenMoE(
+                model_dim=4,
+                hidden_size=7,
+                num_local_experts=3,
+                top_k=2,
+                overlap_degree=2,
+                coalesce_overlap_communication=True,
+                grouped_gemm=reference_grouped_gemm,
+            )
+        with self.assertRaisesRegex(ValueError, "requires degree 2"):
+            TutelPrimusUnevenMoE(
+                model_dim=4,
+                hidden_size=7,
+                num_local_experts=3,
+                top_k=2,
+                overlap_degree=1,
+                coalesce_overlap_backward=True,
+                fuse_overlap_merge=True,
+                grouped_gemm=reference_grouped_gemm,
+            )
+
     def test_source_major_permutation_and_inverse(self):
         counts = torch.tensor([[2, 1, 0], [1, 0, 2]])
         order, inverse, group_lens = build_expert_permutation(counts)
@@ -111,6 +155,18 @@ class PrimusUnevenTests(unittest.TestCase):
         expert_major = source_major.index_select(0, order)
         restored = expert_major.index_select(0, inverse)
         torch.testing.assert_close(restored, source_major)
+
+    def test_chunk_major_to_peer_major_permutation_and_inverse(self):
+        order, inverse, combined = build_peer_major_permutation(
+            [[2, 1, 3], [1, 2, 1]], device=torch.device("cpu")
+        )
+        self.assertEqual(combined, [3, 3, 4])
+        chunk_major = torch.arange(10)
+        peer_major = chunk_major.index_select(0, order)
+        self.assertEqual(peer_major.tolist(), [0, 1, 6, 2, 7, 8, 3, 4, 5, 9])
+        torch.testing.assert_close(
+            peer_major.index_select(0, inverse), chunk_major
+        )
 
     def test_single_rank_forward_and_backward_are_dropless(self):
         moe = PrimusUnevenMoE(
@@ -150,6 +206,33 @@ class PrimusUnevenTests(unittest.TestCase):
         self.assertEqual(int(moe.dispatch_count.sum()), 16)
         # ceil(8 / 4) * top_k = 4 slots for each selected expert.
         self.assertEqual(int(moe.admitted_dispatch_count.sum()), 8)
+
+    def test_deepseek_bias_controls_selection_and_updates_by_load_sign(self):
+        moe = PrimusUnevenMoE(
+            model_dim=4,
+            hidden_size=7,
+            num_local_experts=4,
+            top_k=1,
+            router_bias_update_rate=0.1,
+            grouped_gemm=reference_grouped_gemm,
+        )
+        with torch.no_grad():
+            moe.gate.weight.zero_()
+            moe.expert_bias.zero_()
+            moe.expert_bias[2] = 1.0
+
+        moe(torch.randn(8, 4))
+        self.assertEqual(moe.dispatch_count.tolist(), [0, 0, 8, 0])
+        self.assertEqual(moe.local_tokens_per_expert.tolist(), [0, 0, 8, 0])
+
+        counts = moe.update_expert_bias()
+        self.assertEqual(counts.tolist(), [0, 0, 8, 0])
+        torch.testing.assert_close(
+            moe.expert_bias,
+            torch.tensor([0.1, 0.1, 0.9, 0.1]),
+        )
+        self.assertEqual(moe.local_tokens_per_expert.tolist(), [0, 0, 0, 0])
+        self.assertIsNone(moe.expert_bias.grad)
 
     def test_tutel_router_uses_first_choice_gshard_loss(self):
         moe = TutelPrimusUnevenMoE(
@@ -235,6 +318,42 @@ class PrimusUnevenTests(unittest.TestCase):
         torch.testing.assert_close(overlapped.w1.grad, baseline.w1.grad)
         torch.testing.assert_close(overlapped.w2.grad, baseline.w2.grad)
 
+    def test_asymmetric_overlap_matches_od1_output_and_gradients(self):
+        baseline = TutelPrimusUnevenMoE(
+            model_dim=4,
+            hidden_size=7,
+            num_local_experts=4,
+            top_k=2,
+            capacity_factor=1.25,
+            overlap_degree=1,
+            grouped_gemm=reference_grouped_gemm,
+        )
+        overlapped = TutelPrimusUnevenMoE(
+            model_dim=4,
+            hidden_size=7,
+            num_local_experts=4,
+            top_k=2,
+            capacity_factor=1.25,
+            overlap_degree=2,
+            overlap_first_chunk_fraction=1.0 / 3.0,
+            coalesce_overlap_backward=True,
+            grouped_gemm=reference_grouped_gemm,
+        )
+        overlapped.load_state_dict(baseline.state_dict())
+        baseline_input = torch.randn(3, 5, 4, requires_grad=True)
+        overlap_input = baseline_input.detach().clone().requires_grad_(True)
+
+        baseline_output = baseline(baseline_input)
+        overlap_output = overlapped(overlap_input)
+        torch.testing.assert_close(overlap_output, baseline_output)
+
+        baseline_output.square().mean().backward()
+        overlap_output.square().mean().backward()
+        torch.testing.assert_close(overlap_input.grad, baseline_input.grad)
+        torch.testing.assert_close(overlapped.gate.weight.grad, baseline.gate.weight.grad)
+        torch.testing.assert_close(overlapped.w1.grad, baseline.w1.grad)
+        torch.testing.assert_close(overlapped.w2.grad, baseline.w2.grad)
+
     def test_two_rank_dispatch_matches_central_reference(self):
         with tempfile.TemporaryDirectory() as tmp:
             init_path = str(Path(tmp) / "gloo-init")
@@ -250,6 +369,26 @@ class PrimusUnevenTests(unittest.TestCase):
             mp.spawn(
                 _distributed_reference_worker,
                 args=(2, init_path, 2),
+                nprocs=2,
+                join=True,
+            )
+
+    def test_two_rank_coalesced_backward_matches_central_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            init_path = str(Path(tmp) / "gloo-coalesced-init")
+            mp.spawn(
+                _distributed_reference_worker,
+                args=(2, init_path, 2, True),
+                nprocs=2,
+                join=True,
+            )
+
+    def test_two_rank_coalesced_communication_matches_central_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            init_path = str(Path(tmp) / "gloo-coalesced-communication-init")
+            mp.spawn(
+                _distributed_reference_worker,
+                args=(2, init_path, 2, True, True),
                 nprocs=2,
                 join=True,
             )

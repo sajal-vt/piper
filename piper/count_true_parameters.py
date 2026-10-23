@@ -6,6 +6,7 @@ def count_true_model_parameters(
     model: torch.nn.Module,
     pp_group,
     ep_group,
+    dp_group=None,
 ) -> int:
     """
     Count true (deduplicated) model parameters across PP + EP parallelism.
@@ -26,6 +27,8 @@ def count_true_model_parameters(
     ep_rank = dist.get_rank(ep_group)
     ep_size = dist.get_world_size(ep_group)
     pp_size = dist.get_world_size(pp_group)
+    dp_size = dist.get_world_size(dp_group) if dp_group is not None else 1
+    dp_rank = dist.get_rank(dp_group) if dp_group is not None else 0
     world_size = dist.get_world_size()
 
     # ------------------------------------------------------------------ #
@@ -70,7 +73,14 @@ def count_true_model_parameters(
     deduped_nonexpert = local_nonexpert_params if ep_rank == 0 else 0
     deduped_expert    = local_expert_params          # always unique
 
-    local_true = deduped_nonexpert + deduped_expert
+    # DP replicas hold identical logical model shards, so only replica zero
+    # contributes to the global parameter count.
+    local_true = (
+        deduped_nonexpert + deduped_expert if dp_rank == 0 else 0
+    )
+    if dp_rank != 0:
+        deduped_nonexpert = 0
+        deduped_expert = 0
 
     # ------------------------------------------------------------------ #
     # 3. Reduce across ALL ranks onto global rank 0                        #
@@ -105,7 +115,10 @@ def count_true_model_parameters(
         print(sep)
         print(f"{'True Model Parameter Report (deduplicated)':^68}")
         print(sep)
-        print(f"  World size : {world_size}  |  PP size : {pp_size}  |  EP size : {ep_size}")
+        print(
+            f"  World size : {world_size}  |  DP size : {dp_size}  |  "
+            f"PP size : {pp_size}  |  EP size : {ep_size}"
+        )
         print(sep)
         print(f"  {'Parameter Type':<30} {'Count':>15} {'(M)':>10}")
         print("-" * 68)
@@ -120,4 +133,3 @@ def count_true_model_parameters(
         print(sep)
 
     return global_total
-

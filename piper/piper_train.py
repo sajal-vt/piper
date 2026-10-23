@@ -47,11 +47,13 @@ parser.add_argument('--local_rank', type=int, default=-1)
 parser.add_argument('--batch_size', type=int, default=16)
 parser.add_argument('--pp_size', type=int, default=2)
 parser.add_argument('--ep_size', type=int, default=8)
+parser.add_argument('--dp_size', type=int, default=1)
 parser.add_argument('--num_tokens', type=int, default=512)
 parser.add_argument('--model_dim', type=int, default=4096)
 parser.add_argument('--hidden_size', type=int, default=4096)
 parser.add_argument('--num_global_experts', type=int, default=-1)
 parser.add_argument('--num_local_experts', type=int, default=2)
+parser.add_argument('--num_shared_experts', type=int, default=0)
 parser.add_argument('--dtype', type=str, default='float16')
 parser.add_argument('--fp32_gate', default=True, action='store_true')
 parser.add_argument('--top', type=int, default=2)
@@ -79,6 +81,7 @@ parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_availa
 parser.add_argument('--use_2dh', default=False, action='store_true')
 parser.add_argument('--eval', default=False, action='store_true')
 parser.add_argument('--capacity_factor', type=float, default=1.0)
+parser.add_argument('--router_bias_update_rate', type=float, default=0.0)
 parser.add_argument('--megablocks_size', type=int, default=0)
 parser.add_argument('--moe_backend', choices=('tutel', 'primus_uneven'),
                     default='tutel')
@@ -131,7 +134,9 @@ if args.use_tensorcore:
 # Distributed environment  (mirrors original SLURM-aware setup, but also
 # calls init_process_group so the pipeline library can create sub-groups)
 # ---------------------------------------------------------------------------
-default_pg_timeout = timedelta(minutes=15)
+default_pg_timeout = timedelta(
+    minutes=int(os.environ.get('PIPER_PG_TIMEOUT_MINUTES', '15'))
+)
 
 import resource
 
@@ -538,6 +543,17 @@ num_layers             = args.num_layers
 num_stages             = args.num_pipeline_stages
 num_microbatches       = args.num_microbatches
 micro_batch_size       = batch_size // num_microbatches
+gradient_accumulation_steps = args.gradient_accumulation_steps
+if num_microbatches % gradient_accumulation_steps != 0:
+    raise ValueError(
+        'num_microbatches (%d) must be divisible by '
+        'gradient_accumulation_steps (%d)'
+        % (num_microbatches, gradient_accumulation_steps)
+    )
+schedule_num_microbatches = (
+    num_microbatches // gradient_accumulation_steps
+)
+accumulation_batch_size = batch_size // gradient_accumulation_steps
 
 if num_local_experts < 1:
     num_local_experts = num_global_experts / ep_size
@@ -559,12 +575,15 @@ torch.set_default_dtype(_dtype_map[args.dtype])
 # ---------------------------------------------------------------------------
 assert num_layers >= num_stages, \
     f"num_layers ({num_layers}) must be >= num_pipeline_stages ({num_stages})"
-assert num_microbatches >= num_stages, \
-    f"num_microbatches ({num_microbatches}) must be >= num_pipeline_stages ({num_stages})"
+assert schedule_num_microbatches >= num_stages, \
+    (f"microbatches per accumulation ({schedule_num_microbatches}) must be "
+     f">= num_pipeline_stages ({num_stages})")
 assert batch_size % num_microbatches == 0, \
     f"batch_size ({batch_size}) must be divisible by num_microbatches ({num_microbatches})"
-assert dist_world_size % num_stages == 0, \
-    f"world_size ({dist_world_size}) must be divisible by num_pipeline_stages ({num_stages})"
+assert args.dp_size >= 1, f"dp_size ({args.dp_size}) must be positive"
+assert dist_world_size == args.dp_size * args.pp_size * args.ep_size, \
+    (f"world_size ({dist_world_size}) must equal DP*PP*EP "
+     f"({args.dp_size}*{args.pp_size}*{args.ep_size})")
 if args.moe_backend == 'primus_uneven':
     if a2a_ffn_overlap_degree != 1:
         raise ValueError(
@@ -588,11 +607,6 @@ if args.tutel_expert_kernel in ('primus_grouped', 'primus_uneven'):
     if args.tutel_grouped_gemm_num_cu < 0:
         raise ValueError('--tutel_grouped_gemm_num_cu must be non-negative')
     if args.tutel_expert_kernel == 'primus_uneven':
-        if args.tutel_grouped_gemm_num_cu:
-            raise ValueError(
-                'Tutel primus_uneven does not yet support '
-                '--tutel_grouped_gemm_num_cu'
-            )
         if dist_rank == 0 and args.use_2dh:
             print(
                 'Tutel primus_uneven: --use_2dh applies only to native Tutel '
@@ -611,6 +625,18 @@ if args.loss_log_interval < 1:
     raise ValueError('--loss_log_interval must be positive')
 if args.gradient_accumulation_steps < 1:
     raise ValueError('--gradient_accumulation_steps must be positive')
+if args.num_shared_experts < 0:
+    raise ValueError('--num_shared_experts must be non-negative')
+if args.router_bias_update_rate < 0.0:
+    raise ValueError('--router_bias_update_rate must be non-negative')
+if (
+    args.router_bias_update_rate > 0.0
+    and args.moe_backend != 'primus_uneven'
+    and args.tutel_expert_kernel != 'primus_uneven'
+):
+    raise ValueError(
+        '--router_bias_update_rate requires a primus_uneven router'
+    )
 if not 0 <= args.lr_warmup_steps <= args.num_steps:
     raise ValueError('--lr_warmup_steps must be within [0, num_steps]')
 if args.min_learning_rate is None:
@@ -625,6 +651,21 @@ if not 0.0 <= args.adamw_beta1 < 1.0 or not 0.0 <= args.adamw_beta2 < 1.0:
 # ---------------------------------------------------------------------------
 # Layer definitions  (FullMoELayer unchanged from original SMOREModel)
 # ---------------------------------------------------------------------------
+
+class SharedExpertFFN(torch.nn.Module):
+    """Replicated always-on FFN added alongside the routed expert mixture."""
+
+    def __init__(self, seed: int):
+        super().__init__()
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            self.w1 = nn.Linear(model_dim, hidden_size, bias=False)
+            self.w2 = nn.Linear(hidden_size, model_dim, bias=False)
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        activation = F.gelu if args.gpt_block else F.relu
+        return self.w2(activation(self.w1(value)))
+
 
 class FullMoELayer(torch.nn.Module):
     """Attention + MoE block — the building block of SMOREModel."""
@@ -651,7 +692,24 @@ class FullMoELayer(torch.nn.Module):
                 schedule=args.primus_schedule,
                 activation='gelu' if args.gpt_block else 'relu',
                 capacity_factor=args.capacity_factor,
+                router_bias_update_rate=args.router_bias_update_rate,
                 overlap_degree=a2a_ffn_overlap_degree,
+                overlap_first_chunk_fraction=float(os.environ.get(
+                    'PIPER_OVERLAP_FIRST_CHUNK_FRACTION', '0.5'
+                )),
+                coalesce_overlap_backward=os.environ.get(
+                    'PIPER_COALESCE_OVERLAP_BACKWARD', '0'
+                ) == '1',
+                coalesce_overlap_communication=os.environ.get(
+                    'PIPER_COALESCE_OVERLAP_COMMUNICATION', '0'
+                ) == '1',
+                overlap_partition_experts=os.environ.get(
+                    'PIPER_OVERLAP_PARTITION_EXPERTS', '0'
+                ) == '1',
+                fuse_overlap_merge=os.environ.get(
+                    'PIPER_FUSE_OVERLAP_MERGE', '0'
+                ) == '1',
+                grouped_gemm_num_cu=args.tutel_grouped_gemm_num_cu,
             )
         elif args.tutel_expert_kernel == 'primus_uneven':
             moe = TutelPrimusUnevenMoE(
@@ -668,6 +726,24 @@ class FullMoELayer(torch.nn.Module):
                 schedule=args.primus_schedule,
                 activation='gelu' if args.gpt_block else 'relu',
                 capacity_factor=args.capacity_factor,
+                router_bias_update_rate=args.router_bias_update_rate,
+                overlap_degree=a2a_ffn_overlap_degree,
+                overlap_first_chunk_fraction=float(os.environ.get(
+                    'PIPER_OVERLAP_FIRST_CHUNK_FRACTION', '0.5'
+                )),
+                coalesce_overlap_backward=os.environ.get(
+                    'PIPER_COALESCE_OVERLAP_BACKWARD', '0'
+                ) == '1',
+                coalesce_overlap_communication=os.environ.get(
+                    'PIPER_COALESCE_OVERLAP_COMMUNICATION', '0'
+                ) == '1',
+                overlap_partition_experts=os.environ.get(
+                    'PIPER_OVERLAP_PARTITION_EXPERTS', '0'
+                ) == '1',
+                fuse_overlap_merge=os.environ.get(
+                    'PIPER_FUSE_OVERLAP_MERGE', '0'
+                ) == '1',
+                grouped_gemm_num_cu=args.tutel_grouped_gemm_num_cu,
             )
         else:
             if args.tutel_expert_kernel == 'primus_grouped':
@@ -707,6 +783,10 @@ class FullMoELayer(torch.nn.Module):
             (lambda value: moe(value, megablocks_size=args.megablocks_size))
             if args.megablocks_size > 0 else None
         )
+        shared_experts = [
+            SharedExpertFFN(seed=1_000_000 + gate_seed * 100 + shared_index)
+            for shared_index in range(args.num_shared_experts)
+        ]
         if args.gpt_block:
             self.block = GPTPreNormMoEBlock(
                 attention,
@@ -716,6 +796,7 @@ class FullMoELayer(torch.nn.Module):
                 hidden_dropout=args.hidden_dropout,
                 checkpoint_activation=args.checkpoint_activation,
                 moe_forward=moe_forward,
+                shared_experts=shared_experts,
             )
         else:
             self.block = AttentionMoEBlock(
@@ -723,6 +804,7 @@ class FullMoELayer(torch.nn.Module):
                 moe,
                 checkpoint_activation=args.checkpoint_activation,
                 moe_forward=moe_forward,
+                shared_experts=shared_experts,
             )
 
     @property
@@ -783,7 +865,11 @@ class AttachLoadBalancingLoss(torch.autograd.Function):
 
 pp_size, ep_size = args.pp_size, args.ep_size
 
-stage_rank   = dist_rank // ep_size
+replica_width = pp_size * ep_size
+dp_size = args.dp_size
+dp_rank = dist_rank // replica_width
+replica_rank = dist_rank % replica_width
+stage_rank   = replica_rank // ep_size
 is_first     = (stage_rank == 0)
 is_last      = (stage_rank == num_stages - 1)
 
@@ -794,8 +880,9 @@ layer_start = sum(layers_per_stage + (1 if s < extra else 0) for s in range(stag
 layer_count = layers_per_stage + (1 if stage_rank < extra else 0)
 layer_end   = layer_start + layer_count
 
-print(f"[Stage {stage_rank}] FullMoELayers [{layer_start}, {layer_end})  "
-           f"is_first={is_first}  is_last={is_last}", flush=True)
+print(f"[DP {dp_rank}, stage {stage_rank}] FullMoELayers "
+      f"[{layer_start}, {layer_end}) is_first={is_first} "
+      f"is_last={is_last}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -808,11 +895,12 @@ class PipelineStageModule(nn.Module):
 
     def __init__(self, layer_start: int, layer_end: int, is_first_stage: bool, is_last_stage: bool, ep_group=None):
         super().__init__()
-        # layer_seed mirrors the original per-rank seed convention
+        # Use the rank within a model replica so corresponding DP shards have
+        # identical expert initialization before the explicit DP broadcast.
         self.embedding = nn.Embedding(vocab_size, model_dim) if is_first_stage else None
         self.layers = nn.ModuleList([
             FullMoELayer(
-                layer_seed=dist_rank + idx + 1,
+                layer_seed=replica_rank + idx + 1,
                 gate_seed=idx + 1,
                 group=ep_group,
             )
@@ -834,9 +922,9 @@ class PipelineStageModule(nn.Module):
             l_aux = self.get_l_aux()
             if l_aux is not None:
                 x = AttachLoadBalancingLoss.apply(
-                    x,
-                    l_aux,
-                    args.l_aux_wt / args.gradient_accumulation_steps,
+                x,
+                l_aux,
+                args.l_aux_wt / num_microbatches,
                 )
         if self.final_layernorm is not None:
             x = self.final_layernorm(x)
@@ -853,30 +941,61 @@ class PipelineStageModule(nn.Module):
                 total = l if total is None else total + l
         return total
 
+    @torch.no_grad()
+    def update_router_expert_bias(self, ep_group):
+        """Update every local layer's selection bias from global EP loads."""
+        moes = [
+            layer.moe for layer in self.layers
+            if getattr(layer.moe, 'expert_bias', None) is not None
+        ]
+        if not moes:
+            return None
+        tokens_per_expert = torch.stack([
+            moe.local_tokens_per_expert for moe in moes
+        ])
+        if dist.is_initialized() and dist.get_world_size(ep_group) > 1:
+            dist.all_reduce(tokens_per_expert, group=ep_group)
+        for moe, counts in zip(moes, tokens_per_expert):
+            moe.update_expert_bias(counts)
+        return tokens_per_expert
+
 
 # ---------------------------------------------------------------------------
 # Pipeline process group
 # ---------------------------------------------------------------------------
 
-def create_groups(pp_size=1, ep_size=1):
+def create_groups(dp_size=1, pp_size=1, ep_size=1):
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    stage_index = rank // ep_size
-    num_stages = pp_size
-    local_rank = os.environ["LOCAL_RANK"]
-    device = torch.device(f'cuda:{torch.cuda.current_device()}')
-    #print(f"Inspecting world. {rank}, {world_size}, {stage_index}")
-    mesh_2d = init_device_mesh("cuda", (pp_size, ep_size), mesh_dim_names=("pp", "ep"))
+    expected_world_size = dp_size * pp_size * ep_size
+    if world_size != expected_world_size:
+        raise ValueError(
+            f'world_size={world_size} must equal DP*PP*EP='
+            f'{dp_size}*{pp_size}*{ep_size}={expected_world_size}'
+        )
+    replica_width = pp_size * ep_size
+    dp_index = rank // replica_width
+    stage_index = (rank % replica_width) // ep_size
+    mesh_3d = init_device_mesh(
+        "cuda", (dp_size, pp_size, ep_size),
+        mesh_dim_names=("dp", "pp", "ep"),
+    )
 
-    #print(f"SD: device_mesh -- {vars(mesh_2d)}")
-    #print(f"Inspecting device mesh. {pp_size}, {ep_size}, {mesh_2d}")
-    ep_group = mesh_2d.get_group(mesh_dim="ep")
-    pp_group = mesh_2d.get_group(mesh_dim="pp")
-    #print(f"SD: rank = {rank}, ep_group_ranks = {torch.distributed.get_process_group_ranks(ep_group)}")    
-    #print(f"SD: rank = {rank}, pp_group_ranks = {torch.distributed.get_process_group_ranks(pp_group)}")    
-    return ep_group, pp_group, stage_index
+    dp_group = mesh_3d.get_group(mesh_dim="dp")
+    ep_group = mesh_3d.get_group(mesh_dim="ep")
+    pp_group = mesh_3d.get_group(mesh_dim="pp")
+    # DeviceMesh creates its subgroups with PyTorch's default NCCL timeout
+    # (10 minutes), independently of the timeout passed to the world group.
+    # Cold Triton compilation can legitimately exceed that on large models.
+    from torch.distributed.distributed_c10d import _set_pg_timeout
+    _set_pg_timeout(default_pg_timeout, ep_group)
+    _set_pg_timeout(default_pg_timeout, pp_group)
+    _set_pg_timeout(default_pg_timeout, dp_group)
+    return dp_group, ep_group, pp_group, dp_index, stage_index
 
-ep_group, pp_group, stage_index = create_groups(args.pp_size, args.ep_size)
+dp_group, ep_group, pp_group, dp_index, stage_index = create_groups(
+    args.dp_size, args.pp_size, args.ep_size
+)
 pipeline_group = pp_group
 _init_piper_tutel_2dh_groups(
     args.pp_size,
@@ -904,6 +1023,107 @@ try:
         is_last_stage=is_last,
         ep_group=ep_group
     ).to(device)
+    if args.tutel_expert_kernel == 'primus_uneven':
+        effective_overlap_degrees = {
+            layer.moe.overlap_degree for layer in stage_module.layers
+        }
+        effective_first_chunk_fractions = {
+            layer.moe.overlap_first_chunk_fraction
+            for layer in stage_module.layers
+        }
+        effective_coalesced_backwards = {
+            layer.moe.coalesce_overlap_backward
+            for layer in stage_module.layers
+        }
+        effective_coalesced_communications = {
+            layer.moe.coalesce_overlap_communication
+            for layer in stage_module.layers
+        }
+        effective_fused_overlap_merges = {
+            layer.moe.fuse_overlap_merge for layer in stage_module.layers
+        }
+        effective_expert_partitions = {
+            layer.moe.overlap_partition_experts
+            for layer in stage_module.layers
+        }
+        if effective_overlap_degrees != {a2a_ffn_overlap_degree}:
+            raise RuntimeError(
+                'Tutel Primus uneven overlap mismatch: requested=%d, '
+                'effective=%s'
+                % (a2a_ffn_overlap_degree, sorted(effective_overlap_degrees))
+            )
+        requested_coalesced_backward = os.environ.get(
+            'PIPER_COALESCE_OVERLAP_BACKWARD', '0'
+        ) == '1'
+        if effective_coalesced_backwards != {requested_coalesced_backward}:
+            raise RuntimeError(
+                'Tutel Primus uneven coalesced-backward mismatch: '
+                'requested=%s, effective=%s'
+                % (
+                    requested_coalesced_backward,
+                    sorted(effective_coalesced_backwards),
+                )
+            )
+        requested_coalesced_communication = os.environ.get(
+            'PIPER_COALESCE_OVERLAP_COMMUNICATION', '0'
+        ) == '1'
+        if effective_coalesced_communications != {
+            requested_coalesced_communication
+        }:
+            raise RuntimeError(
+                'Tutel Primus uneven coalesced-communication mismatch: '
+                'requested=%s, effective=%s'
+                % (
+                    requested_coalesced_communication,
+                    sorted(effective_coalesced_communications),
+                )
+            )
+        requested_fused_overlap_merge = os.environ.get(
+            'PIPER_FUSE_OVERLAP_MERGE', '0'
+        ) == '1'
+        if effective_fused_overlap_merges != {requested_fused_overlap_merge}:
+            raise RuntimeError(
+                'Tutel Primus uneven fused-merge mismatch: '
+                'requested=%s, effective=%s'
+                % (
+                    requested_fused_overlap_merge,
+                    sorted(effective_fused_overlap_merges),
+                )
+            )
+        requested_expert_partition = os.environ.get(
+            'PIPER_OVERLAP_PARTITION_EXPERTS', '0'
+        ) == '1'
+        if effective_expert_partitions != {requested_expert_partition}:
+            raise RuntimeError(
+                'Tutel Primus uneven expert-partition mismatch: '
+                'requested=%s, effective=%s'
+                % (
+                    requested_expert_partition,
+                    sorted(effective_expert_partitions),
+                )
+            )
+        if dist_rank == 0:
+            print(
+                'TUTEL-PRIMUS-UNEVEN-OVERLAP requested=%d effective=%d '
+                'first_chunk_fraction=%s coalesced_backward=%s '
+                'coalesced_communication=%s expert_partition=%s '
+                'fused_merge=%s'
+                % (
+                    a2a_ffn_overlap_degree,
+                    next(iter(effective_overlap_degrees)),
+                    sorted(effective_first_chunk_fractions),
+                    next(iter(effective_coalesced_backwards)),
+                    next(iter(effective_coalesced_communications)),
+                    next(iter(effective_expert_partitions)),
+                    next(iter(effective_fused_overlap_merges)),
+                ),
+                flush=True,
+            )
+    # Every DP replica must start from identical parameters. Broadcast from
+    # replica zero within each matching [pipeline stage, expert lane] group.
+    if dp_size > 1:
+        for parameter in stage_module.parameters():
+            dist.broadcast(parameter.data, group=dp_group, group_src=0)
     print("Created model", flush=True)
     log_memory(0, dist.get_rank())
     if resource_telemetry is not None:
@@ -921,6 +1141,7 @@ true_total_params = count_true_model_parameters(
     stage_module,
     pp_group,
     ep_group,
+    dp_group,
 ) / 1E9
 
 if dist_rank == 0:
@@ -1045,7 +1266,11 @@ def criterion_with_load_balance(logits, targets):
     loss_components.append((
         lm_loss.detach(), l_aux.detach(), weighted_aux.detach()
     ))
-    return lm_loss / args.gradient_accumulation_steps
+    # Schedule1F1B backpropagates one criterion result per microbatch. Scale
+    # by the full optimizer-step microbatch count so changing the split between
+    # pipeline fill (factor) and gradient accumulation does not change the
+    # mathematical gradient.
+    return lm_loss / num_microbatches
 
 if HAS_PIPE:
     # Example input used by PipelineStage to trace inter-stage tensor shapes
@@ -1101,7 +1326,7 @@ if HAS_PIPE:
     enable_ep_sync = os.environ.get('PIPER_EP_SYNC_BARRIERS', '1') == '1'
     schedule = Schedule1F1BWithEPSync(
         stage=pipe_stage,
-        n_microbatches=num_microbatches,
+        n_microbatches=schedule_num_microbatches,
         loss_fn=criterion_with_load_balance,
         ep_group=ep_group,
         enable_ep_sync=enable_ep_sync,
@@ -1171,6 +1396,17 @@ def synchronize_shared_gradients():
             parameter.grad.mul_(1.0 / ep_size)
 
 
+def synchronize_data_parallel_gradients():
+    """Average every model shard across matching DP replicas."""
+
+    if dp_size == 1:
+        return
+    for parameter in stage_module.parameters():
+        if parameter.grad is not None:
+            dist.all_reduce(parameter.grad, group=dp_group)
+            parameter.grad.mul_(1.0 / dp_size)
+
+
 def clip_distributed_gradient_norm(max_norm):
     """Clip one logical PP/EP model with replicated shared params counted once."""
 
@@ -1184,6 +1420,7 @@ def clip_distributed_gradient_norm(max_norm):
             parameter.grad.detach(), ord=2, dtype=torch.float32
         )
         contribution = parameter_norm.double().square()
+        contribution = contribution / dp_size
         if not hasattr(parameter, 'skip_allreduce'):
             contribution = contribution / ep_size
         squared_norm.add_(contribution)
@@ -1255,20 +1492,20 @@ y_mbs = y.chunk(num_microbatches, dim=0)   # tuple of [micro_bs]
 # ---------------------------------------------------------------------------
 # Benchmark header
 # ---------------------------------------------------------------------------
-tuples = (dist_world_size, num_stages, args.dtype, model_dim, hidden_size,
+tuples = (dist_world_size, dp_size, num_stages, args.dtype, model_dim, hidden_size,
           batch_size, num_local_experts, top_value,
           a2a_ffn_overlap_degree, args.parallel_type, device)
 print(
-    '[Benchmark] world_size=%s, pipeline_stages=%s, dtype=%s, '
+    '[Benchmark] world_size=%s, data_parallel_size=%s, pipeline_stages=%s, dtype=%s, '
     'model_dim=%s, hidden_size=%s, batch_size=%s, '
     'num_local_experts=%s, topK=%s, a2a_ffn_overlap_degree=%s, '
     'parallel_type=`%s`, device=`%s`, moe_backend=`%s`, '
     'primus_schedule=`%s`, tutel_expert_kernel=`%s`, grouped_num_cu=%s, '
-    'gradient_accumulation_steps=%s'
+    'gradient_accumulation_steps=%s, num_shared_experts=%s'
     % (tuples + (
         args.moe_backend, args.primus_schedule,
         args.tutel_expert_kernel, args.tutel_grouped_gemm_num_cu,
-        args.gradient_accumulation_steps,
+        args.gradient_accumulation_steps, args.num_shared_experts,
     )),
     flush=True
 )
@@ -1370,6 +1607,7 @@ router_profile_interval = int(
 if router_profile_interval < 1:
     raise ValueError('PIPER_ROUTER_PROFILE_INTERVAL must be positive')
 router_dispatch_history = []
+router_bias_history = []
 router_profile_steps = []
 phase_timing_trace = os.environ.get('PIPER_PHASE_TIMING_TRACE', '0') == '1'
 if dist_rank == 0:
@@ -1395,8 +1633,8 @@ for i in range(num_steps):
     if token_stream is not None:
         input_tokens, target_tokens = token_stream.batch(
             step=i,
-            ep_rank=dist_rank % ep_size,
-            ep_size=ep_size,
+            ep_rank=dp_rank * ep_size + dist.get_rank(ep_group),
+            ep_size=dp_size * ep_size,
             batch_size=batch_size,
             sequence_length=num_tokens,
             objective=args.data_objective,
@@ -1440,35 +1678,49 @@ for i in range(num_steps):
             schedule_phase_start = time.perf_counter()
         if HAS_PIPE:
             print(f"Rank={rank}, First = {is_first}, Last = {is_last}", flush=True)
-            if is_first and is_last:
-                # PP=1: this rank owns both ends of the pipeline and must
-                # provide inputs and targets in the same schedule call.
-                x_gpu = x.to("cuda", non_blocking=True)
-                y_gpu = y.to("cuda", non_blocking=True)
-                schedule.step(x_gpu, target=y_gpu.long(), losses=losses)
-                del x_gpu, y_gpu
-                print(f"Rank={rank} completed single-stage pass", flush=True)
-            elif is_first:
-                # First stage: provide input micro-batches to the pipeline
-                x_gpu = x.to("cuda", non_blocking=True)
-                schedule.step(x_gpu)
-                del x_gpu
-                print(f"Rank={rank} completed stage-0 pass", flush=True)
-            elif is_last:
-                # Last stage: provide targets; Schedule1F1B applies criterion
-                # and populates `losses` with per-micro-batch loss scalars
-                print(f"Rank={rank} attempting last-stage pass", flush=True)
-                y_gpu = y.to("cuda", non_blocking=True)
-                schedule.step(target=y_gpu.long(), losses=losses)  
-                #print(f"Rank={rank}, dtypes of logits and y = {logits.dtype}, {y.dtype}")
-                #print(f"Rank={rank}, shapes of logits and y = {logits.shape}, {y.shape}")
-                #losses_exp = criterion(logits, y.long())
-                del y_gpu
-                print(f"Rank={rank} completed last-stage pass", flush=True)# with losses = {losses}, exp_losses = {losses_exp}")
-            else:
-                # Middle stages: just run the schedule — receive, compute, send
-                schedule.step()
-                print(f"Rank={rank} completed stage {stage_rank} ", flush=True)
+            # True gradient accumulation: run one bounded-size 1F1B schedule
+            # per accumulation slice and retain gradients, not activations,
+            # between calls. Previously GA was folded into one enormous
+            # schedule, causing memory to scale with the full accumulated
+            # batch and OOM at large fixed-global-batch scaling points.
+            for accumulation_step in range(gradient_accumulation_steps):
+                accumulation_start = (
+                    accumulation_step * accumulation_batch_size
+                )
+                if is_first and is_last:
+                    # PP=1: this rank owns both ends of the pipeline and must
+                    # provide inputs and targets in the same schedule call.
+                    x_gpu = x.narrow(
+                        0, accumulation_start, accumulation_batch_size
+                    ).to("cuda", non_blocking=True)
+                    y_gpu = y.narrow(
+                        0, accumulation_start, accumulation_batch_size
+                    ).to("cuda", non_blocking=True)
+                    schedule.step(x_gpu, target=y_gpu.long(), losses=losses)
+                    del x_gpu, y_gpu
+                elif is_first:
+                    # First stage: provide this accumulation slice.
+                    x_gpu = x.narrow(
+                        0, accumulation_start, accumulation_batch_size
+                    ).to("cuda", non_blocking=True)
+                    schedule.step(x_gpu)
+                    del x_gpu
+                elif is_last:
+                    # Last stage: provide this slice's targets; the schedule
+                    # applies the criterion and appends microbatch losses.
+                    y_gpu = y.narrow(
+                        0, accumulation_start, accumulation_batch_size
+                    ).to("cuda", non_blocking=True)
+                    schedule.step(target=y_gpu.long(), losses=losses)
+                    del y_gpu
+                else:
+                    # Middle stages receive, compute, and send each slice.
+                    schedule.step()
+            print(
+                f"Rank={rank} completed {gradient_accumulation_steps} "
+                "accumulation schedules",
+                flush=True,
+            )
             log_memory(i, rank)
 
         else:
@@ -1488,6 +1740,7 @@ for i in range(num_steps):
             )
             shared_gradient_start = time.perf_counter()
         synchronize_shared_gradients()
+        synchronize_data_parallel_gradients()
         if time_runtime_phases:
             torch.cuda.synchronize()
             resource_telemetry.emit(
@@ -1522,6 +1775,28 @@ for i in range(num_steps):
             torch.cuda.synchronize()
             optimizer_phase_start = time.perf_counter()
         optimizer.step()
+        router_bias_counts = stage_module.update_router_expert_bias(ep_group)
+        if (
+            router_bias_counts is not None
+            and ((i + 1) % router_profile_interval == 0 or i == num_steps - 1)
+            and dist.get_rank(ep_group) == 0
+        ):
+            biases = torch.stack([
+                layer.moe.expert_bias for layer in stage_module.layers
+            ])
+            mean_counts = router_bias_counts.mean(dim=1)
+            count_cv = (
+                router_bias_counts.std(dim=1, unbiased=False) / mean_counts
+            ).mean()
+            print(
+                'ROUTER-BIAS-STEP-%d [stage %d]: rate=%.6g, '
+                'load_cv=%.6f, bias_min=%.6f, bias_max=%.6f'
+                % (
+                    i, stage_rank, args.router_bias_update_rate,
+                    float(count_cv), float(biases.min()), float(biases.max()),
+                ),
+                flush=True,
+            )
         if time_runtime_phases:
             torch.cuda.synchronize()
             resource_telemetry.emit(
@@ -1581,6 +1856,11 @@ for i in range(num_steps):
             layer.moe.dispatch_count.detach().to(torch.int64)
             for layer in stage_module.layers
         ]).clone())
+        if args.router_bias_update_rate > 0.0:
+            router_bias_history.append(torch.stack([
+                layer.moe.expert_bias.detach().to(torch.float32)
+                for layer in stage_module.layers
+            ]).clone())
         router_profile_steps.append(i)
 
     print("Freeing up memory", flush=True)
@@ -1645,6 +1925,10 @@ for i in range(num_steps):
         dist.all_reduce(instantaneous, group=ep_group)
         dist.all_reduce(window, group=ep_group)
         instantaneous /= ep_size
+        if dp_size > 1:
+            dist.all_reduce(instantaneous, group=dp_group)
+            dist.all_reduce(window, group=dp_group)
+            instantaneous /= dp_size
         window_count = int(window[3].item())
         window_lm = float(window[0] / window[3])
         window_aux = float(window[1] / window[3])
@@ -1697,8 +1981,9 @@ for i in range(num_steps):
     rank = dist.get_rank()
     if rank == 0:
         print(
-            'STEP-%s [BS-%d, EP-%d, PP-%d] [stage %d]: loss = unavailable-on-stage-0, step_time = %.6f sec, perf = %.2f tflops.'
-            % (i, batch_size, ep_size, pp_size, stage_rank, t_stop - t_start, tflops),
+            'STEP-%s [BS-%d, EP-%d, PP-%d] [DP-%d] [stage %d]: loss = unavailable-on-stage-0, step_time = %.6f sec, perf = %.2f tflops.'
+            % (i, batch_size, ep_size, pp_size, dp_size, stage_rank,
+               t_stop - t_start, tflops),
             flush=True
         )
 
@@ -1718,6 +2003,10 @@ if router_profile_enabled:
     # is retained so the archive can answer both source-GPU and destination-
     # GPU/expert workload questions without rerunning training.
     local_dispatch = torch.stack(router_dispatch_history, dim=0)
+    bias_by_step = (
+        torch.stack(router_bias_history, dim=0)
+        if router_bias_history else None
+    )
     num_profiled_steps, num_profiled_layers, num_global_experts = (
         local_dispatch.shape
     )
@@ -1820,6 +2109,28 @@ if router_profile_enabled:
                 )
                 step_layers.append({
                     'global_layer': layer_start + local_layer,
+                    'expert_bias': (
+                        [
+                            float(value) for value in bias_by_step[
+                                step, local_layer
+                            ].to(device='cpu').tolist()
+                        ]
+                        if bias_by_step is not None else None
+                    ),
+                    'expert_bias_min': (
+                        float(bias_by_step[step, local_layer].min())
+                        if bias_by_step is not None else None
+                    ),
+                    'expert_bias_max': (
+                        float(bias_by_step[step, local_layer].max())
+                        if bias_by_step is not None else None
+                    ),
+                    'expert_bias_std': (
+                        float(
+                            bias_by_step[step, local_layer].std(unbiased=False)
+                        )
+                        if bias_by_step is not None else None
+                    ),
                     'per_source_expert_capacity': layer_capacity,
                     'padded_compute_slots_per_expert': (
                         layer_capacity * ep_size
@@ -1960,6 +2271,8 @@ if router_profile_enabled:
             layer_profiles.append(layer_profile)
 
         summary = {
+            'data_parallel_rank': dp_rank,
+            'data_parallel_size': dp_size,
             'stage': stage_rank,
             'global_layer_range': [layer_start, layer_end],
             'profiled_steps': num_profiled_steps,
@@ -1970,6 +2283,7 @@ if router_profile_enabled:
             'top_k': top_value,
             'moe_backend': args.moe_backend,
             'capacity_factor': args.capacity_factor,
+            'router_bias_update_rate': args.router_bias_update_rate,
             'per_source_expert_capacity': (
                 [
                     float(value)
@@ -2028,8 +2342,9 @@ if router_profile_enabled:
             'PIPER_ROUTER_PROFILE_DIR', 'piper-router-profile'
         )
         os.makedirs(router_profile_dir, exist_ok=True)
+        dp_suffix = f'-dp{dp_rank}' if dp_size > 1 else ''
         router_profile_path = os.path.join(
-            router_profile_dir, f'stage-{stage_rank}.json'
+            router_profile_dir, f'stage-{stage_rank}{dp_suffix}.json'
         )
         with open(router_profile_path, 'w') as handle:
             json.dump(router_profile, handle, indent=2, sort_keys=True)
@@ -2053,7 +2368,14 @@ if router_profile_enabled:
                 capacity_by_layer.to(device='cpu', dtype=torch.int32)
                 if capacity_by_layer is not None else None
             ),
-        }, os.path.join(router_profile_dir, f'stage-{stage_rank}-history.pt'))
+            'expert_bias_by_step_layer': (
+                bias_by_step.to(device='cpu', dtype=torch.float32)
+                if bias_by_step is not None else None
+            ),
+        }, os.path.join(
+            router_profile_dir,
+            f'stage-{stage_rank}{dp_suffix}-history.pt',
+        ))
         if args.moe_backend == 'primus_uneven':
             print(
                 'ROUTER-SUMMARY stage=%d layers=%d:%d backend=primus_uneven '
@@ -2094,14 +2416,14 @@ if torch.cuda.is_available():
 dist.barrier()
 dist.destroy_process_group()
 print("Distributed teardown complete", flush=True)
-# Tutel's native overlap extension keeps a process-global NCCL communicator,
-# streams, and events but exposes no matching finalizer.  On Lux/ROCm the C++
-# static teardown can therefore SIGABRT after all Python and distributed work
-# has completed.  Skip interpreter finalizers only for the affected OD>1 path;
-# all benchmark output and router artifacts have already been flushed above.
+# Tutel's native overlap extension and the Primus uneven OD>1 path both retain
+# process-global ROCm objects after the distributed process group is gone.  On
+# Lux their C++ static finalizers can hang or SIGABRT after every rank has
+# already printed successful teardown.  Skip interpreter finalizers for every
+# Tutel OD>1 path; all benchmark output and router artifacts have already been
+# flushed above.
 if (
     args.moe_backend == 'tutel'
-    and args.tutel_expert_kernel != 'primus_uneven'
     and args.a2a_ffn_overlap_degree > 1
 ):
     sys.stdout.flush()

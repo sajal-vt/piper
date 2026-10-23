@@ -44,6 +44,16 @@ class PiperGPTBlockTests(unittest.TestCase):
         output.sum().backward()
         torch.testing.assert_close(value.grad, torch.ones_like(value))
 
+    def test_shared_expert_is_added_to_routed_output(self):
+        block = GPTPreNormMoEBlock(
+            TupleScale(0.0), Scale(2.0), 2, hidden_dropout=0.0,
+            shared_experts=[Scale(5.0)],
+        )
+        value = torch.tensor([[[1.0, 3.0]]])
+        normalized = block.post_attention_layernorm(value)
+        expected = value + 7.0 * normalized
+        torch.testing.assert_close(block(value), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

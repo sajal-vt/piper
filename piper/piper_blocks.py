@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 from torch import nn
@@ -17,12 +17,14 @@ class AttentionMoEBlock(nn.Module):
         *,
         checkpoint_activation: bool = False,
         moe_forward: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        shared_experts: Sequence[nn.Module] | None = None,
     ) -> None:
         super().__init__()
         self.attn = attention
         self.moe = moe
         self.checkpoint_activation = checkpoint_activation
         self._moe_forward = moe_forward
+        self.shared_experts = nn.ModuleList(shared_experts or ())
 
     def _attention(self, value: torch.Tensor) -> torch.Tensor:
         with torch.autograd.profiler.record_function("piper::attention"):
@@ -32,8 +34,13 @@ class AttentionMoEBlock(nn.Module):
     def _moe(self, value: torch.Tensor) -> torch.Tensor:
         with torch.autograd.profiler.record_function("piper::moe"):
             if self._moe_forward is not None:
-                return self._moe_forward(value)
-            return self.moe(value)
+                output = self._moe_forward(value)
+            else:
+                output = self.moe(value)
+        with torch.autograd.profiler.record_function("piper::shared_experts"):
+            for expert in self.shared_experts:
+                output = output + expert(value)
+        return output
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.checkpoint_activation:
@@ -57,6 +64,7 @@ class GPTPreNormMoEBlock(nn.Module):
         hidden_dropout: float = 0.1,
         checkpoint_activation: bool = False,
         moe_forward: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        shared_experts: Sequence[nn.Module] | None = None,
     ) -> None:
         super().__init__()
         if not 0.0 <= hidden_dropout < 1.0:
@@ -70,6 +78,7 @@ class GPTPreNormMoEBlock(nn.Module):
         self.hidden_dropout = hidden_dropout
         self.checkpoint_activation = checkpoint_activation
         self._moe_forward = moe_forward
+        self.shared_experts = nn.ModuleList(shared_experts or ())
 
     def _attention(self, value: torch.Tensor) -> torch.Tensor:
         with torch.autograd.profiler.record_function("piper::attention"):
@@ -79,8 +88,13 @@ class GPTPreNormMoEBlock(nn.Module):
     def _moe(self, value: torch.Tensor) -> torch.Tensor:
         with torch.autograd.profiler.record_function("piper::moe"):
             if self._moe_forward is not None:
-                return self._moe_forward(value)
-            return self.moe(value)
+                output = self._moe_forward(value)
+            else:
+                output = self.moe(value)
+        with torch.autograd.profiler.record_function("piper::shared_experts"):
+            for expert in self.shared_experts:
+                output = output + expert(value)
+        return output
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         normalized = self.input_layernorm(x)
